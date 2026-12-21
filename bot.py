@@ -15,6 +15,7 @@ import shutil
 import asyncio
 import logging
 import tempfile
+import threading
 import time
 import subprocess
 import urllib.error
@@ -52,7 +53,11 @@ MEGA_PASS = _env("MEGA_PASS")
 GROUP_LIMIT = 19           # сообщений за 60 с в группу/канал (каждый файл альбома — сообщение)
 PRIVATE_DELAY = 1.0        # секунд на одно сообщение в личном чате
 ALBUM_SIZE = 10            # файлов в альбоме (максимум Telegram — 10)
-PREPARE_AHEAD = 15         # сколько файлов обрабатывать заранее, пока идёт отправка
+PREPARE_AHEAD = 6          # сколько файлов обрабатывать заранее, пока идёт отправка
+# Лимит места на диске хостинга: скачали столько — отправили, удалили, качаем следующую порцию.
+# Рядом лежат ещё обработанные копии, поэтому ставь не больше половины свободного места.
+DISK_BUDGET = int(float(os.environ.get("DISK_BUDGET_MB", "300")) * 1024 * 1024)
+WATCH_EVERY = 1.0          # как часто проверять занятое место при скачивании, сек
 STATUS_EVERY = 20          # как часто обновлять сообщение с прогрессом, сек
 CROP_REF_HEIGHT = 1280     # 70 px срезается на каждые 1280 px высоты (меняется в /menu)
 TG_LIMIT_BYTES = 49_000_000  # лимит Bot API на файл — 50 МБ, берём с запасом
@@ -255,7 +260,38 @@ class MegaQuotaError(RuntimeError):
     """MEGA вернул 509: превышен лимит трафика для IP/аккаунта."""
 
 
-def download_mega_folder(url: str) -> None:
+def _is_temp(p: Path) -> bool:
+    return "megatmp" in p.name.lower()  # недокачанные файлы megatools
+
+
+def downloaded_bytes() -> int:
+    total = 0
+    for p in DOWNLOAD_DIR.rglob("*"):
+        try:
+            if p.is_file() and not _is_temp(p):
+                total += p.stat().st_size
+        except OSError:
+            pass
+    return total
+
+
+def clean_temp() -> None:
+    for p in DOWNLOAD_DIR.rglob("*"):
+        if p.is_file() and _is_temp(p):
+            p.unlink(missing_ok=True)
+
+
+def make_placeholder(path: Path) -> None:
+    """Освобождает место, но оставляет пустой файл с тем же именем:
+    megatools видит его и второй раз эту картинку не качает."""
+    try:
+        open(path, "wb").close()
+    except OSError as e:
+        log.warning("Не удалось очистить %s: %s", path, e)
+
+
+def download_mega_folder(url: str) -> bool:
+    """True — вся папка пройдена; False — остановились из-за лимита диска (качать дальше после отправки)."""
     log.info("Скачиваю папку MEGA…")
     cmd = [*MEGADL]
     if NET_PROXY:
@@ -265,29 +301,48 @@ def download_mega_folder(url: str) -> None:
     cmd += ["--no-progress", "--path", str(DOWNLOAD_DIR), url]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, encoding="utf-8", errors="replace")
+    over, stop = threading.Event(), threading.Event()
+
+    def watch() -> None:
+        while not stop.wait(WATCH_EVERY):
+            if downloaded_bytes() >= DISK_BUDGET:
+                over.set()
+                proc.kill()
+                return
+
+    threading.Thread(target=watch, daemon=True).start()
     tail: list[str] = []
     errors: list[str] = []
-    for line in proc.stdout:  # type: ignore[union-attr]
-        line = line.strip()
-        if not line:
-            continue
-        tail = (tail + [line])[-6:]
-        if "ERROR" in line and len(errors) < 200:
-            errors.append(line)
-        if "509" in line or "over quota" in line.lower():
-            proc.kill()  # megatools иначе ждёт 256+ секунд и пробует снова
+    try:
+        for line in proc.stdout:  # type: ignore[union-attr]
+            line = line.strip()
+            if not line:
+                continue
+            tail = (tail + [line])[-6:]
+            if "ERROR" in line and len(errors) < 200:
+                errors.append(line)
+            if "509" in line or "over quota" in line.lower():
+                proc.kill()  # megatools иначе ждёт 256+ секунд и пробует снова
+                proc.wait()
+                raise MegaQuotaError(
+                    "MEGA: превышен лимит трафика (509 over quota). Лимит привязан к IP-адресу: "
+                    "смени сервер или подожди несколько часов и нажми «Запустить». "
+                    "Уже отправленное заново не качается.")
+        proc.wait()
+    finally:
+        stop.set()
+        if proc.poll() is None:
+            proc.kill()
             proc.wait()
-            raise MegaQuotaError(
-                "MEGA: превышен лимит трафика (509 over quota). Лимит привязан к IP-адресу: "
-                "смени сервер в VPN или подожди несколько часов и нажми «Запустить». "
-                "Уже скачанное заново не качается.")
-    proc.wait()
+        clean_temp()
+    if over.is_set():
+        return False
     if proc.returncode != 0:
-        # при повторном запуске megatools ругается на уже скачанные файлы — это не сбой
+        # при повторном запуске megatools ругается на уже обработанные файлы — это не сбой
         real = [e for e in errors if "already exists" not in e.lower()]
         if real or not errors:
-            raise RuntimeError("MEGA: " + (" | ".join((real or tail)[-3:]) or "ошибка скачивания")
-                               + " (если MEGA не открывается — включи VPN)")
+            raise RuntimeError("MEGA: " + (" | ".join((real or tail)[-3:]) or "ошибка скачивания"))
+    return True
 
 
 def name_key(path: Path) -> list:
@@ -299,11 +354,20 @@ def name_key(path: Path) -> list:
             for part in (*rel.parts[:-1], rel.stem, rel.suffix)]
 
 
-def list_media() -> list[Path]:
-    return sorted((p for p in DOWNLOAD_DIR.rglob("*")
-                   if p.is_file() and p.suffix.lower() in PHOTO_EXT | VIDEO_EXT
-                   and not any(re.search(pat, p.name) for pat in SKIP_PATTERNS)),
-                  key=name_key)
+def pending(sent: set[str]) -> list[Path]:
+    """Скачанные и ещё не отправленные файлы (по названию).
+    Всё лишнее (уже отправленное, рекламное, не фото/видео) тут же превращается в пустышку."""
+    todo = []
+    for p in DOWNLOAD_DIR.rglob("*"):
+        if not p.is_file() or _is_temp(p) or p.stat().st_size == 0:
+            continue
+        if (p.suffix.lower() not in PHOTO_EXT | VIDEO_EXT
+                or any(re.search(pat, p.name) for pat in SKIP_PATTERNS)
+                or file_key(p) in sent):
+            make_placeholder(p)
+        else:
+            todo.append(p)
+    return sorted(todo, key=name_key)
 
 
 # ---------------------------------------------------------------- обработка медиа
@@ -493,10 +557,14 @@ def is_admin(user_id: int) -> bool:
 
 # ---------------------------------------------------------------- синхронизация
 async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> None:
+    """Цикл: скачали порцию (до DISK_BUDGET) → обрезали → отправили → удалили → следующая порция."""
     bot = app.bot
     chat_id = S["target_chat_id"] or report_chat
     cancel_event.clear()
     msg = None
+    sent = load_state()
+    ok, errors, cycle = 0, [], 0
+    last_status = 0.0
 
     async def say(text: str, markup=None):
         nonlocal msg
@@ -505,54 +573,14 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
         else:
             await edit(msg, text, markup)
 
-    if not quiet:
-        await say("⬇️ Скачиваю папку из MEGA…", STOP_KB)
-    try:
-        await asyncio.to_thread(download_mega_folder, S["mega_url"])
-    except RuntimeError as e:
-        has_new = any(file_key(p) not in load_state() for p in list_media())
-        if quiet and isinstance(e, MegaQuotaError):
-            log.warning("%s", e)
-            if not has_new:
-                return
-        elif not has_new:
-            raise
-        else:
-            await say(f"⚠️ {e}\nОтправляю то, что уже скачано.", STOP_KB)
-
-    sent = load_state()
-    todo = [p for p in list_media() if file_key(p) not in sent]
-    if not todo:
-        if not quiet:
-            await say("✅ Новых файлов нет.")
-        return
-
-    ok, errors = 0, []
-    total = len(todo)
-    tmp = Path(tempfile.mkdtemp(prefix="kidalshchik_"))
-    queue: asyncio.Queue = asyncio.Queue(maxsize=PREPARE_AHEAD)
-
-    async def producer():
-        for n, src in enumerate(todo):
-            if cancel_event.is_set():
-                break
-            try:
-                await queue.put(await asyncio.to_thread(prepare, src, tmp, n))
-            except Exception as e:  # noqa: BLE001
-                log.exception("Ошибка обработки %s", src)
-                errors.append(f"{src.name}: {e}")
-        await queue.put(None)
-
-    last_status = 0.0
-
-    async def progress():
+    async def progress(force: bool = False):
         """Прогресс не чаще STATUS_EVERY: эти сообщения тоже расходуют лимит Telegram."""
         nonlocal last_status
-        if time.monotonic() - last_status < STATUS_EVERY:
+        if not force and time.monotonic() - last_status < STATUS_EVERY:
             return
         last_status = time.monotonic()
         try:
-            await say(f"📤 Отправлено {ok} из {total} · ⚠️ {len(errors)}", STOP_KB)
+            await say(f"📤 Отправлено: {ok} · ⚠️ ошибок: {len(errors)} · порция {cycle}", STOP_KB)
         except TelegramError as e:  # статус не важен — из-за него отправка не прерывается
             log.warning("Не удалось обновить статус: %s", e)
 
@@ -561,8 +589,16 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
         for it in items:
             sent.add(file_key(it.src))
             it.out.unlink(missing_ok=True)
+        save_state(sent)  # сначала запоминаем, потом чистим: при сбое дубль не уйдёт
+        for it in items:
+            make_placeholder(it.src)
         ok += len(items)
-        save_state(sent)
+
+    def fail(items: list[Item], e) -> None:
+        for it in items:
+            errors.append(f"{it.src.name}: {e}")
+            it.out.unlink(missing_ok=True)
+            make_placeholder(it.src)  # не качаем и не пробуем снова, чтобы не зациклиться
 
     async def flush(batch: list[Item]):
         if not batch or cancel_event.is_set():
@@ -576,43 +612,94 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
                 for it in batch:
                     await flush([it])
             else:
-                errors.append(f"{batch[0].src.name}: {e}")
+                fail(batch, e)
         except Exception as e:  # noqa: BLE001
             log.exception("Ошибка отправки")
-            errors.append(f"{', '.join(it.src.name for it in batch)}: {e}")
+            fail(batch, e)
         await progress()
 
-    task = asyncio.create_task(producer())
-    try:
-        await progress()
-        batch: list[Item] = []
-        size = 0
-        while not cancel_event.is_set():
-            item = await queue.get()
-            if item is None:
+    async def send_round(todo: list[Path]) -> None:
+        tmp = Path(tempfile.mkdtemp(prefix="kidalshchik_"))
+        queue: asyncio.Queue = asyncio.Queue(maxsize=PREPARE_AHEAD)
+
+        async def producer():
+            for n, src in enumerate(todo):
+                if cancel_event.is_set():
+                    break
+                try:
+                    await queue.put(await asyncio.to_thread(prepare, src, tmp, n))
+                except Exception as e:  # noqa: BLE001
+                    log.exception("Ошибка обработки %s", src)
+                    errors.append(f"{src.name}: {e}")
+                    make_placeholder(src)
+            await queue.put(None)
+
+        task = asyncio.create_task(producer())
+        try:
+            batch: list[Item] = []
+            size = 0
+            while not cancel_event.is_set():
+                item = await queue.get()
+                if item is None:
+                    break
+                if item.kind == "document":  # документы нельзя смешивать с фото и видео
+                    await flush(batch)
+                    await flush([item])
+                    batch, size = [], 0
+                    continue
+                n = item.out.stat().st_size
+                if batch and size + n > TG_LIMIT_BYTES:  # весь альбом тоже должен влезть в 50 МБ
+                    await flush(batch)
+                    batch, size = [], 0
+                batch.append(item)
+                size += n
+                if len(batch) == ALBUM_SIZE:
+                    await flush(batch)
+                    batch, size = [], 0
+            await flush(batch)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    stalled = 0
+    while not cancel_event.is_set():
+        cycle += 1
+        if msg is not None or not quiet:
+            await say("⬇️ Скачиваю " + ("папку из MEGA…" if cycle == 1 else "следующую порцию…"), STOP_KB)
+        finished = False
+        try:
+            finished = await asyncio.to_thread(download_mega_folder, S["mega_url"])
+        except RuntimeError as e:
+            if not pending(sent):
+                if quiet and isinstance(e, MegaQuotaError):
+                    log.warning("%s", e)
+                    if not ok and not errors:
+                        return
+                errors.append(str(e))
                 break
-            if item.kind == "document":  # документы нельзя смешивать с фото и видео
-                await flush(batch)
-                await flush([item])
-                batch, size = [], 0
-                continue
-            n = item.out.stat().st_size
-            if batch and size + n > TG_LIMIT_BYTES:  # весь альбом тоже должен влезть в 50 МБ
-                await flush(batch)
-                batch, size = [], 0
-            batch.append(item)
-            size += n
-            if len(batch) == ALBUM_SIZE:
-                await flush(batch)
-                batch, size = [], 0
-        await flush(batch)
-    finally:
-        task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
-        shutil.rmtree(tmp, ignore_errors=True)
+            await say(f"⚠️ {e}\nОтправляю то, что уже скачано.", STOP_KB)
+            finished = True  # дальше качать не будем
+        todo = pending(sent)
+        if todo:
+            stalled = 0
+            await progress(force=True)
+            await send_round(todo)
+        elif not finished:
+            stalled += 1
+            if stalled >= 2:
+                errors.append("не удаётся скачать ничего нового (проверь DISK_BUDGET_MB: "
+                              "лимит может быть меньше одного файла)")
+                break
+        if finished:
+            break
 
+    if not ok and not errors and not cancel_event.is_set():
+        if not quiet:
+            await say("✅ Новых файлов нет.")
+        return
     head = "⏹ Остановлено." if cancel_event.is_set() else "✅ Готово."
-    text = f"{head} Отправлено: {ok} из {total}."
+    text = f"{head} Отправлено: {ok}."
     if errors:
         text += f"\n⚠️ Ошибок: {len(errors)}\n" + "\n".join(errors[:8])
     for _ in range(3):
@@ -742,7 +829,12 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             save_settings()
             await q.answer("Автосинхронизация недоступна", show_alert=True)
     elif action == "reset":
+        if sync_lock.locked():
+            await q.answer("Дождись окончания отправки или нажми «Стоп»", show_alert=True)
+            return
         STATE_FILE.unlink(missing_ok=True)
+        shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)  # вместе с «пустышками» — тогда всё скачается заново
+        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
         await q.answer("История очищена")
     else:
         await q.answer("Обновлено")
