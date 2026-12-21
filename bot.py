@@ -122,7 +122,18 @@ def find_megatools() -> list[str]:
     if local:
         return local
     if os.name != "nt":
-        raise SystemExit("Не найден megatools. Установи: sudo apt install megatools  или  brew install megatools")
+        # на хостингах без Dockerfile программа обычно не установлена — пробуем поставить сами (нужен root)
+        if shutil.which("apt-get") and hasattr(os, "geteuid") and os.geteuid() == 0:
+            print("Устанавливаю megatools через apt…", flush=True)
+            env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
+            for cmd in (["apt-get", "update", "-qq"], ["apt-get", "install", "-y", "-qq", "megatools"]):
+                subprocess.run(cmd, env=env, check=False)
+            if shutil.which("megadl"):
+                return [shutil.which("megadl")]
+            if shutil.which("megatools"):
+                return [shutil.which("megatools"), "dl"]
+        raise SystemExit("Не найден megatools. Установи: sudo apt install megatools  или  brew install megatools. "
+                         "На хостинге используй сборку по Dockerfile из репозитория.")
 
     print("Скачиваю megatools…", flush=True)
     base = "https://xff.cz/megatools/builds/builds/"
