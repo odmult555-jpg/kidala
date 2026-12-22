@@ -45,7 +45,7 @@ def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
 
 
-TOKEN = _env("BOT_TOKEN")
+TOKEN = _env("BOT_TOKEN") or _env("API_TOKEN")  # API_TOKEN подставляет Bothost
 PROXY = _env("PROXY")            # нужен только если Telegram с хостинга недоступен напрямую
 MEGA_USER = _env("MEGA_USER")    # необязательно: аккаунт MEGA (лимит трафика на аккаунт, а не на IP)
 MEGA_PASS = _env("MEGA_PASS")
@@ -83,7 +83,7 @@ for _d in (DATA_DIR, DOWNLOAD_DIR, TOOLS_DIR):
 from PIL import Image, ImageOps
 from telegram import (ForceReply, InlineKeyboardButton, InlineKeyboardMarkup,
                       InputMediaPhoto, InputMediaVideo, Update)
-from telegram.error import BadRequest, RetryAfter, TelegramError
+from telegram.error import BadRequest, Forbidden, RetryAfter, TelegramError
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, filters)
 
@@ -563,6 +563,7 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
     cancel_event.clear()
     msg = None
     sent = load_state()
+    fatal = asyncio.Event()
     ok, errors, cycle = 0, [], 0
     last_status = 0.0
 
@@ -606,7 +607,16 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
         try:
             if await send_batch(bot, chat_id, batch):
                 mark(batch)
-        except BadRequest as e:
+        except (Forbidden, BadRequest) as e:
+            low = str(e).lower()
+            if isinstance(e, Forbidden) or "chat not found" in low or "not enough rights" in low \
+                    or "have no rights" in low or "chat_write_forbidden" in low:
+                # чат удалён или у бота нет прав: файлы не трогаем, останавливаемся
+                errors.append(f"Не могу писать в чат {chat_id}: {e}. Открой /menu в нужном чате "
+                              "и нажми «📍 Слать в этот чат».")
+                fatal.set()
+                cancel_event.set()
+                return
             if len(batch) > 1:  # альбом не принят из-за какого-то файла — шлём по одному
                 log.warning("Альбом не принят (%s), отправляю по одному", e)
                 for it in batch:
@@ -698,7 +708,8 @@ async def run_sync(app: Application, report_chat: int, quiet: bool = False) -> N
         if not quiet:
             await say("✅ Новых файлов нет.")
         return
-    head = "⏹ Остановлено." if cancel_event.is_set() else "✅ Готово."
+    head = "⏹ Остановлено." if cancel_event.is_set() and not fatal.is_set() else (
+        "❌ Не отправилось." if fatal.is_set() else "✅ Готово.")
     text = f"{head} Отправлено: {ok}."
     if errors:
         text += f"\n⚠️ Ошибок: {len(errors)}\n" + "\n".join(errors[:8])
